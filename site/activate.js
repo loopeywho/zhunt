@@ -8,7 +8,7 @@
 
   function fail(message) {
     title.textContent = 'We could not fetch your key';
-    detail.textContent = message + ' If you were charged and this keeps happening, email kwokwingfoods@gmail.com with the email you used at checkout (never your card details).';
+    detail.textContent = message + ' If you were charged and this keeps happening, email loopeywho@icloud.com with the email you used at checkout (never your card details).';
   }
 
   if (!session) {
