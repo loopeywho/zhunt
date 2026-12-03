@@ -305,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
                 "features": PLAN_FEATURES[STATE["plan"]], "feature_labels": FEATURE_LABELS,
                 "upgrade_url": "https://zhunt.kindredwildcat.com/#pricing",
                 "setup_guide_url": "https://zhunt.kindredwildcat.com/setup.html",
-                "support_email": "kwokwingfoods@gmail.com",
+                "support_email": "loopeywho@icloud.com",
             })
         if u.path == "/zhunt/api/catalog":
             return self._send(200, catalog_payload())

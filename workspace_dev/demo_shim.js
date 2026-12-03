@@ -285,7 +285,7 @@
         features: [],
         feature_labels: { premium_fallback: 'Premium models (GPT, Claude, Gemini Pro) when free models run out, under your monthly cap' },
         upgrade_url: 'https://zhunt.kindredwildcat.com/#pricing',
-        setup_guide_url: 'https://zhunt.kindredwildcat.com/setup.html', support_email: 'kwokwingfoods@gmail.com' }));
+        setup_guide_url: 'https://zhunt.kindredwildcat.com/setup.html', support_email: 'loopeywho@icloud.com' }));
     }
     if (rest === 'themes') {
       return Promise.resolve(json(200, { themes: THEMES.map(function (n) { return { name: n, builtin: true }; }) }));

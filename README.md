@@ -11,7 +11,7 @@ for coding tools such as Codex and Hermes.
 >
 > Website and live demo: <https://zhunt.kindredwildcat.com> ·
 > [try the demo](https://zhunt.kindredwildcat.com/demo/) · feedback:
-> kwokwingfoods@gmail.com
+> loopeywho@icloud.com
 
 ## How it works
 

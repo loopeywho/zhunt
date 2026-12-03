@@ -28,7 +28,7 @@ from zhunt.auth import write_private_text
 PREFIX = "ZHUNT1"
 UPGRADE_URL = "https://zhunt.kindredwildcat.com/#pricing"
 SETUP_GUIDE_URL = "https://zhunt.kindredwildcat.com/setup.html"
-SUPPORT_EMAIL = "kwokwingfoods@gmail.com"
+SUPPORT_EMAIL = "loopeywho@icloud.com"
 # A lapsed subscription keeps Pro for this long after the key's expiry, so a renewal
 # that is a few days late (or a laptop that was offline) does not switch features off.
 GRACE_SECONDS = 7 * 24 * 3600

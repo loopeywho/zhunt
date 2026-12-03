@@ -5,7 +5,7 @@
 
 **Who we are.** Zhunt is made by Kindred Wildcat, a business based in the United Kingdom
 ([registered postal address]), the controller of the personal data described here.
-Contact: kwokwingfoods@gmail.com.
+Contact: loopeywho@icloud.com.
 
 ## The short version
 

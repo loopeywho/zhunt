@@ -4,7 +4,7 @@
 > consumer-law parts (cancellation, refunds, renewal) reviewed.
 
 These terms are between you and Kindred Wildcat, a business based in the United Kingdom
-([registered postal address]) ("we"). Contact: kwokwingfoods@gmail.com.
+([registered postal address]) ("we"). Contact: loopeywho@icloud.com.
 
 ## 1. The software
 
