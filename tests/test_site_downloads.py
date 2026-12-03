@@ -15,6 +15,22 @@ def test_install_section_points_at_the_v2_package_not_v1_installers():
     assert "OpenRouter" not in html and "Nous Portal" not in html
 
 
+def test_homepage_offers_the_verified_portable_preview_downloads():
+    # setup.html already links these; the homepage must too, or a visitor who never
+    # opens the guide sees no way to try the product without a Python toolchain.
+    html = (SITE / "index.html").read_text(encoding="utf-8")
+
+    for name in ("Zhunt-Portable-macos-arm64.tar.gz", "Zhunt-Setup-linux-x64.tar.gz"):
+        url = "https://github.com/loopeywho/zhunt/releases/download/v0.2.0.dev0/" + name
+        assert f'href="{url}"' in html
+        assert f'href="{url}.sha256"' in html
+    # the source install stays available below the downloads
+    assert html.index("Zhunt-Portable-macos-arm64.tar.gz") < html.index("uv tool install")
+    # honest limits travel with the download, not only in the guide
+    for text in ("unsigned and not notarized", "glibc 2.35", "no tested Windows download"):
+        assert text.lower() in html.lower()
+
+
 def test_pre_release_takes_no_payments_until_pro_can_be_activated():
     # Pre-release: the licence service is not configured, so a checkout would charge people
     # who then get no key. Put the payment link back (Pro card and disclosure) for launch.
