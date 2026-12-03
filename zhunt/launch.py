@@ -9,6 +9,7 @@ app's own help output or documentation; see the notes on each builder.
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import shlex
 import shutil
@@ -26,7 +27,7 @@ MODEL_ALIAS = "zhunt-auto"
 CODEX_KEY_ENV = "ZHUNT_API_KEY"
 REDACTED = "***"
 
-LAUNCHABLE_APPS = ("codex", "hermes")
+LAUNCHABLE_APPS = ("claude", "codex", "hermes")
 
 # Apps that can only be pointed at Zhunt through their own settings UI/files.
 MANUAL_APPS: dict[str, tuple[str, ...]] = {
@@ -82,8 +83,24 @@ def build_plan(
     if app not in LAUNCHABLE_APPS:
         raise LaunchError(f"unknown app: {app}")
     root = f"http://127.0.0.1:{port}"
-    builders = {"codex": _codex, "hermes": _hermes}
+    builders = {"claude": _claude, "codex": _codex, "hermes": _hermes}
     return builders[app](root, key, tuple(extra_args))
+
+
+def _claude(root: str, key: str, extra: tuple[str, ...]) -> LaunchPlan:
+    # Claude Code reads ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY from its process
+    # environment (appending /v1/messages to ANTHROPIC_BASE_URL). No config file
+    # is written and the key stays off the command line.
+    env = {
+        "ANTHROPIC_BASE_URL": root,
+        "ANTHROPIC_API_KEY": key,
+    }
+    return LaunchPlan(
+        app="claude",
+        argv=("claude", "--model", MODEL_ALIAS, *extra),
+        env=env,
+        secret_names=frozenset({"ANTHROPIC_API_KEY"}),
+    )
 
 
 def _codex(root: str, key: str, extra: tuple[str, ...]) -> LaunchPlan:
@@ -149,6 +166,18 @@ def preflight_warnings(
     cwd = cwd or Path.cwd()
     environ = os.environ if environ is None else environ
     warnings: list[str] = []
+    if app == "claude":
+        settings_path = home / ".claude" / "settings.json"
+        found = _claude_settings_env_names(
+            settings_path,
+            {"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"},
+        )
+        if found:
+            warnings.append(
+                f"{settings_path} defines {', '.join(sorted(found))}; Claude Code's "
+                "settings.json env block can override the shell environment and divert "
+                "requests away from Zhunt. Remove those keys to use `zhunt launch claude`."
+            )
     if app == "hermes":
         hermes_home = Path(environ.get("HERMES_HOME") or home / ".hermes").expanduser()
         found = _dotenv_names(
@@ -229,6 +258,21 @@ def _stdin_is_tty() -> bool:
         return os.isatty(sys.stdin.fileno())
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def _claude_settings_env_names(path: Path, wanted: set[str]) -> set[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    env_block = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(env_block, dict):
+        return set()
+    return {
+        name
+        for name in wanted
+        if isinstance(env_block.get(name), str) and env_block[name].strip()
+    }
 
 
 def _dotenv_names(path: Path, wanted: set[str]) -> set[str]:

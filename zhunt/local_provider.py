@@ -34,6 +34,7 @@ import httpx
 
 from zhunt.brain import Tier
 from zhunt.catalog import Catalog, CatalogModel, Limits, Provider
+from zhunt.translate import canonicalize_for_prefix_cache
 
 PLATFORM = "local"
 URL_ENV = "ZHUNT_LOCAL_URL"
@@ -44,11 +45,18 @@ TOOLS_ENV = "ZHUNT_LOCAL_TOOLS"
 DEFAULT_PORT = 8080
 DEFAULT_MODEL = "local-model"
 DEFAULT_CONTEXT = 1024
+MIN_TOOLS_CONTEXT = 4096
 PRIVATE_HEADER = "x-zhunt-private"
 # Model aliases that mean "only my local model".
 LOCAL_ALIASES = frozenset({"zhunt-local", "zhunt-private"})
 _TRUTHY = {"1", "true", "yes", "on"}
 _HEALTH_TIMEOUT = 2.0
+
+
+def local_tools_env_value(context_window: int) -> str:
+    """Return ``'1'`` when the local context window can safely carry tool schemas, else ``'0'``."""
+
+    return "1" if context_window >= MIN_TOOLS_CONTEXT else "0"
 
 
 class LocalConfigError(ValueError):
@@ -82,11 +90,17 @@ def config_from_env(env: Mapping[str, str]) -> LocalConfig | None:
     raw_context = (env.get(CONTEXT_ENV) or "").strip()
     if raw_context and (not raw_context.isdigit() or int(raw_context) < 1):
         raise LocalConfigError(f"{CONTEXT_ENV} must be a positive number of tokens")
+    context_window = int(raw_context) if raw_context else DEFAULT_CONTEXT
+    raw_tools = (env.get(TOOLS_ENV) or "").strip().lower()
+    if raw_tools:
+        supports_tools = raw_tools in _TRUTHY
+    else:
+        supports_tools = context_window >= MIN_TOOLS_CONTEXT
     return LocalConfig(
         base_url=base_url,
         model=(env.get(MODEL_ENV) or "").strip() or DEFAULT_MODEL,
-        context_window=int(raw_context) if raw_context else DEFAULT_CONTEXT,
-        supports_tools=(env.get(TOOLS_ENV) or "").strip().lower() in _TRUTHY,
+        context_window=context_window,
+        supports_tools=supports_tools,
     )
 
 

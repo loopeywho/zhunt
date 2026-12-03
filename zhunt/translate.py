@@ -10,12 +10,17 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from uuid import uuid4
 
 from zhunt.adapters.base import text_content
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+_THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 # Anthropic requires max_tokens; LiteLLM's default when a caller sent none.
 DEFAULT_ANTHROPIC_MAX_TOKENS = 4096
@@ -111,6 +116,192 @@ def _tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
     }
 
 
+def _sort_json_keys(value: Any) -> Any:
+    """Recursively sort mapping keys while preserving list order and values."""
+
+    if isinstance(value, Mapping):
+        return {
+            key: _sort_json_keys(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, list):
+        return [_sort_json_keys(item) for item in value]
+    return value
+
+
+def _normalize_system_content(content: Any) -> Any:
+    """Normalize an array of text-only system blocks to a single canonical string."""
+
+    if not isinstance(content, list):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            if item:
+                parts.append(item)
+            continue
+        if isinstance(item, Mapping) and item.get("type") in (
+            None, "text", "input_text", "output_text"
+        ):
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+            continue
+        # Non-text block (e.g. image): keep structure, canonicalize keys only.
+        return [_sort_json_keys(block) for block in content]
+    return "\n".join(parts)
+
+
+def canonicalize_for_prefix_cache(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically canonicalize a local inference payload for prefix-cache reuse.
+
+    Recursively sorts JSON tool/schema keys and normalizes array ``system`` prompts
+    so coding agents (Claude Code, Codex, Hermes) produce byte-stable prompt prefixes
+    without altering semantic content or mutating ``payload``.
+    """
+
+    out: dict[str, Any] = dict(payload)
+    if isinstance(out.get("system"), list):
+        out["system"] = _normalize_system_content(out["system"])
+    if isinstance(out.get("tools"), list):
+        out["tools"] = [_sort_json_keys(tool) for tool in out["tools"]]
+    for key in ("tool_choice", "response_format", "text"):
+        if isinstance(out.get(key), Mapping):
+            out[key] = _sort_json_keys(out[key])
+    for seq_key in ("messages", "input"):
+        items = out.get(seq_key)
+        if not isinstance(items, list):
+            continue
+        normalized_items: list[Any] = []
+        for item in items:
+            if (
+                isinstance(item, Mapping)
+                and item.get("role") in ("system", "developer")
+                and isinstance(item.get("content"), list)
+            ):
+                normalized_items.append(
+                    {**item, "content": _normalize_system_content(item.get("content"))}
+                )
+            else:
+                normalized_items.append(item)
+        out[seq_key] = normalized_items
+    return out
+
+
+def _extract_cache_control(blocks: list[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Return a copy of the last valid ``cache_control`` mapping on ``blocks``."""
+
+    found: dict[str, Any] | None = None
+    for block in blocks:
+        cc = block.get("cache_control")
+        if isinstance(cc, Mapping):
+            found = dict(cc)
+    return found
+
+
+def _split_think_content(text: str) -> list[dict[str, Any]]:
+    """Split inline ``<think>...</think>`` tags into Anthropic thinking/text blocks."""
+
+    if not text:
+        return []
+    if _THINK_OPEN not in text or _THINK_CLOSE not in text:
+        return [{"type": "text", "text": text}]
+    blocks: list[dict[str, Any]] = []
+    pos = 0
+    after_think = False
+    for match in _THINK_BLOCK.finditer(text):
+        before = text[pos:match.start()]
+        if after_think:
+            before = before.lstrip("\n")
+        if before:
+            blocks.append({"type": "text", "text": before})
+        thought = match.group(1)
+        if thought:
+            blocks.append({"type": "thinking", "thinking": thought})
+        pos = match.end()
+        after_think = True
+    tail = text[pos:]
+    if after_think:
+        tail = tail.lstrip("\n")
+    if tail:
+        blocks.append({"type": "text", "text": tail})
+    return blocks
+
+
+def _partial_tag_suffix(text: str, tag: str) -> int:
+    """Length of the longest suffix of ``text`` that is a non-empty prefix of ``tag``."""
+
+    max_len = min(len(text), len(tag) - 1)
+    for size in range(max_len, 0, -1):
+        if text.endswith(tag[:size]):
+            return size
+    return 0
+
+
+class _ThinkStreamParser:
+    """Incremental parser splitting streamed ``<think>...</think>`` tags cleanly."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+        self._trim_leading_newline = False
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        self._buf += text
+        out: list[tuple[str, str]] = []
+        while self._buf:
+            if not self._in_think:
+                idx = self._buf.find(_THINK_OPEN)
+                if idx != -1:
+                    before = self._buf[:idx]
+                    self._buf = self._buf[idx + len(_THINK_OPEN):]
+                    self._emit_text(out, before)
+                    self._in_think = True
+                    continue
+                hold = _partial_tag_suffix(self._buf, _THINK_OPEN)
+                safe = self._buf[:-hold] if hold else self._buf
+                self._buf = self._buf[len(safe):]
+                self._emit_text(out, safe)
+                break
+            idx = self._buf.find(_THINK_CLOSE)
+            if idx != -1:
+                thought = self._buf[:idx]
+                self._buf = self._buf[idx + len(_THINK_CLOSE):]
+                if thought:
+                    out.append(("thinking", thought))
+                self._in_think = False
+                self._trim_leading_newline = True
+                continue
+            hold = _partial_tag_suffix(self._buf, _THINK_CLOSE)
+            safe = self._buf[:-hold] if hold else self._buf
+            self._buf = self._buf[len(safe):]
+            if safe:
+                out.append(("thinking", safe))
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        rest, self._buf = self._buf, ""
+        out: list[tuple[str, str]] = []
+        if self._in_think:
+            out.append(("thinking", rest))
+        else:
+            self._emit_text(out, rest)
+        return out
+
+    def _emit_text(self, out: list[tuple[str, str]], piece: str) -> None:
+        if not piece:
+            return
+        if self._trim_leading_newline:
+            piece = piece.lstrip("\n")
+            if not piece:
+                return
+            self._trim_leading_newline = False
+        out.append(("text", piece))
+
+
 # -- Anthropic Messages -> Chat Completions ------------------------------------------
 
 
@@ -118,23 +309,35 @@ def anthropic_to_chat_request(
     messages: list[Any], params: Mapping[str, Any]
 ) -> dict[str, Any]:
     chat: list[dict[str, Any]] = []
-    system = text_content(params.get("system"))
+    raw_system = params.get("system")
+    system = text_content(raw_system)
     if system:
-        chat.append({"role": "system", "content": system})
+        system_message: dict[str, Any] = {"role": "system", "content": system}
+        if isinstance(raw_system, list):
+            cc = _extract_cache_control(_items(raw_system))
+            if cc is not None:
+                system_message["cache_control"] = cc
+        chat.append(system_message)
     for message in _items(messages):
         role, content = message.get("role"), message.get("content")
         if isinstance(content, str):
-            chat.append({"role": role, "content": content})
+            entry: dict[str, Any] = {"role": role, "content": content}
+            if isinstance(message.get("cache_control"), Mapping):
+                entry["cache_control"] = dict(message["cache_control"])
+            chat.append(entry)
         elif role == "assistant":
             chat.append(_anthropic_assistant(_items(content)))
         else:
             chat.extend(_anthropic_user(_items(content)))
     request: dict[str, Any] = {"messages": chat}
-    tools = [
-        _function_tool(t.get("name"), t.get("description"), t.get("input_schema"))
-        for t in _items(params.get("tools"))
-        if "input_schema" in t  # server tools (web search...) have none and are dropped
-    ]
+    tools: list[dict[str, Any]] = []
+    for t in _items(params.get("tools")):
+        if "input_schema" not in t:  # server tools (web search...) have none and are dropped
+            continue
+        tool = _function_tool(t.get("name"), t.get("description"), t.get("input_schema"))
+        if isinstance(t.get("cache_control"), Mapping):
+            tool["cache_control"] = dict(t["cache_control"])
+        tools.append(tool)
     if tools:
         request["tools"] = tools
         choice = _anthropic_tool_choice(params.get("tool_choice"))
@@ -161,6 +364,9 @@ def _anthropic_assistant(blocks: list[Mapping[str, Any]]) -> dict[str, Any]:
     ]
     if calls:
         message["tool_calls"] = calls
+    cc = _extract_cache_control(blocks)
+    if cc is not None:
+        message["cache_control"] = cc
     return message
 
 
@@ -170,28 +376,40 @@ def _anthropic_user(blocks: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
     tool_messages: list[dict[str, Any]] = []
     parts: list[dict[str, Any]] = []
+    user_cc: dict[str, Any] | None = None
     for block in blocks:
         kind = block.get("type")
+        cc = dict(block["cache_control"]) if isinstance(block.get("cache_control"), Mapping) else None
         if kind == "tool_result":
-            tool_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": block.get("tool_use_id"),
-                    "content": text_content(block.get("content")),
-                }
-            )
+            tool_msg: dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": block.get("tool_use_id"),
+                "content": text_content(block.get("content")),
+            }
+            if cc is not None:
+                tool_msg["cache_control"] = cc
+            tool_messages.append(tool_msg)
         elif kind == "text":
             parts.append({"type": "text", "text": block.get("text") or ""})
+            if cc is not None:
+                user_cc = cc
         elif kind == "image":
             source = block.get("source")
             if isinstance(source, Mapping) and source.get("type") == "base64":
                 parts.append(
                     _image_url(f"data:{source.get('media_type')};base64,{source.get('data')}")
                 )
+                if cc is not None:
+                    user_cc = cc
             elif isinstance(source, Mapping) and isinstance(source.get("url"), str):
                 parts.append(_image_url(source["url"]))
+                if cc is not None:
+                    user_cc = cc
     if parts:
-        tool_messages.append({"role": "user", "content": _user_content(parts)})
+        user_msg: dict[str, Any] = {"role": "user", "content": _user_content(parts)}
+        if user_cc is not None:
+            user_msg["cache_control"] = user_cc
+        tool_messages.append(user_msg)
     return tool_messages
 
 
@@ -207,16 +425,19 @@ def _anthropic_tool_choice(choice: Any) -> Any:
 def chat_to_anthropic(response: Mapping[str, Any], model: str) -> dict[str, Any]:
     message, finish = _first_choice(response)
     content: list[dict[str, Any]] = []
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        content.append({"type": "thinking", "thinking": reasoning})
     text = text_content(message.get("content")) or message.get("refusal") or ""
     if text:
-        content.append({"type": "text", "text": text})
+        content.extend(_split_think_content(text))
     for call in _items(message.get("tool_calls")):
         function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
         content.append(
             {
                 "type": "tool_use",
                 "id": call.get("id") or _new_id("toolu"),
-                "name": function.get("name"),
+                "name": function.get("name") or "",
                 "input": _json_object(function.get("arguments")),
             }
         )
@@ -252,60 +473,98 @@ async def chat_stream_to_anthropic(
         },
     }
     index = -1
-    open_block: Any = None  # "text", or ("tool", chat tool index)
+    open_block: Any = None  # "thinking", "text", or ("tool", chat tool index)
+    open_index = -1
     tool_blocks: dict[int, int] = {}
+    think_parser = _ThinkStreamParser()
     finish: str | None = None
     usage: tuple[int, int] | None = None
+
+    def _emit_segment(kind: str, piece: str) -> list[dict[str, Any]]:
+        nonlocal index, open_block, open_index
+        events: list[dict[str, Any]] = []
+        if not piece:
+            return events
+        if open_block != kind:
+            if open_block is not None:
+                events.append({"type": "content_block_stop", "index": open_index})
+            index += 1
+            open_block = kind
+            open_index = index
+            if kind == "thinking":
+                block = {"type": "thinking", "thinking": ""}
+            else:
+                block = {"type": "text", "text": ""}
+            events.append({"type": "content_block_start", "index": index, "content_block": block})
+        if kind == "thinking":
+            delta_body = {"type": "thinking_delta", "thinking": piece}
+        else:
+            delta_body = {"type": "text_delta", "text": piece}
+        events.append({"type": "content_block_delta", "index": open_index, "delta": delta_body})
+        return events
+
     async for chunk in chunks:
+        if not isinstance(chunk, Mapping):
+            continue
         usage = _usage(chunk) or usage
         for choice in _items(chunk.get("choices"))[:1]:
             delta = choice.get("delta") if isinstance(choice.get("delta"), Mapping) else {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                for event in _emit_segment("thinking", reasoning):
+                    yield event
             text = delta.get("content")
             if isinstance(text, str) and text:
-                if open_block != "text":
-                    if open_block is not None:
-                        yield {"type": "content_block_stop", "index": index}
-                    index += 1
-                    open_block = "text"
-                    yield {
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": {"type": "text", "text": ""},
-                    }
-                yield {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "text_delta", "text": text},
-                }
-            for call in _items(delta.get("tool_calls")):
-                position = call.get("index", 0)
+                for seg_kind, seg_text in think_parser.feed(text):
+                    for event in _emit_segment(seg_kind, seg_text):
+                        yield event
+            raw_calls = _items(delta.get("tool_calls"))
+            if raw_calls:
+                for seg_kind, seg_text in think_parser.flush():
+                    for event in _emit_segment(seg_kind, seg_text):
+                        yield event
+            for call in raw_calls:
+                raw_pos = call.get("index")
+                position = raw_pos if isinstance(raw_pos, int) else 0
                 function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
                 if position not in tool_blocks:
                     if open_block is not None:
-                        yield {"type": "content_block_stop", "index": index}
+                        yield {"type": "content_block_stop", "index": open_index}
                     index += 1
                     tool_blocks[position] = index
                     open_block = ("tool", position)
+                    open_index = index
+                    raw_id = call.get("id")
+                    call_id = raw_id if isinstance(raw_id, str) and raw_id else _new_id("toolu")
+                    raw_name = function.get("name")
+                    tool_name = raw_name if isinstance(raw_name, str) else ""
                     yield {
                         "type": "content_block_start",
                         "index": index,
                         "content_block": {
                             "type": "tool_use",
-                            "id": call.get("id") or _new_id("toolu"),
-                            "name": function.get("name"),
+                            "id": call_id,
+                            "name": tool_name,
                             "input": {},
                         },
                     }
                 arguments = function.get("arguments")
+                if isinstance(arguments, Mapping):
+                    arguments = json.dumps(arguments)
                 if isinstance(arguments, str) and arguments:
                     yield {
                         "type": "content_block_delta",
                         "index": tool_blocks[position],
                         "delta": {"type": "input_json_delta", "partial_json": arguments},
                     }
-            finish = choice.get("finish_reason") or finish
+            raw_finish = choice.get("finish_reason")
+            if isinstance(raw_finish, str) and raw_finish:
+                finish = raw_finish
+    for seg_kind, seg_text in think_parser.flush():
+        for event in _emit_segment(seg_kind, seg_text):
+            yield event
     if open_block is not None:
-        yield {"type": "content_block_stop", "index": index}
+        yield {"type": "content_block_stop", "index": open_index}
     input_tokens, output_tokens = usage or (0, 0)
     yield {
         "type": "message_delta",
@@ -319,12 +578,20 @@ async def chat_stream_to_anthropic(
 
 
 def chat_to_anthropic_request(body: Mapping[str, Any]) -> dict[str, Any]:
-    system: list[str] = []
+    system_blocks: list[dict[str, Any]] = []
+    has_system_cc = False
     messages: list[dict[str, Any]] = []
     for message in _items(body.get("messages")):
         role, content = message.get("role"), message.get("content")
+        msg_cc = dict(message["cache_control"]) if isinstance(message.get("cache_control"), Mapping) else None
         if role in ("system", "developer"):
-            system.append(text_content(content))
+            text = text_content(content)
+            if text:
+                block: dict[str, Any] = {"type": "text", "text": text}
+                if msg_cc is not None:
+                    block["cache_control"] = msg_cc
+                    has_system_cc = True
+                system_blocks.append(block)
         elif role == "assistant":
             blocks: list[dict[str, Any]] = []
             text = text_content(content)
@@ -340,16 +607,23 @@ def chat_to_anthropic_request(body: Mapping[str, Any]) -> dict[str, Any]:
                         "input": _json_object(function.get("arguments")),
                     }
                 )
+            if blocks and msg_cc is not None:
+                blocks[-1]["cache_control"] = msg_cc
             _append(messages, "assistant", blocks)
         elif role in ("tool", "function"):
-            result = {
+            result: dict[str, Any] = {
                 "type": "tool_result",
                 "tool_use_id": message.get("tool_call_id"),
                 "content": text_content(content),
             }
+            if msg_cc is not None:
+                result["cache_control"] = msg_cc
             _append(messages, "user", [result])
         else:
-            _append(messages, "user", _anthropic_blocks(content))
+            user_blocks = _anthropic_blocks(content)
+            if user_blocks and msg_cc is not None:
+                user_blocks[-1]["cache_control"] = msg_cc
+            _append(messages, "user", user_blocks)
     request: dict[str, Any] = {
         "model": body.get("model"),
         "messages": messages,
@@ -357,9 +631,11 @@ def chat_to_anthropic_request(body: Mapping[str, Any]) -> dict[str, Any]:
         or body.get("max_completion_tokens")
         or DEFAULT_ANTHROPIC_MAX_TOKENS,
     }
-    joined = "\n".join(part for part in system if part)
-    if joined:
-        request["system"] = joined
+    if system_blocks:
+        if has_system_cc:
+            request["system"] = system_blocks
+        else:
+            request["system"] = "\n".join(b["text"] for b in system_blocks)
     for key in ("temperature", "top_p"):
         if body.get(key) is not None:
             request[key] = body[key]
@@ -369,12 +645,14 @@ def chat_to_anthropic_request(body: Mapping[str, Any]) -> dict[str, Any]:
     tools = []
     for tool in _items(body.get("tools")):
         function = tool.get("function") if isinstance(tool.get("function"), Mapping) else {}
-        anthropic_tool = {
+        anthropic_tool: dict[str, Any] = {
             "name": function.get("name"),
             "input_schema": function.get("parameters") or {"type": "object", "properties": {}},
         }
         if function.get("description"):
             anthropic_tool["description"] = function["description"]
+        if isinstance(tool.get("cache_control"), Mapping):
+            anthropic_tool["cache_control"] = dict(tool["cache_control"])
         tools.append(anthropic_tool)
     if tools:
         request["tools"] = tools
@@ -472,6 +750,8 @@ async def anthropic_stream_to_chat(
         }
 
     async for event in events:
+        if not isinstance(event, Mapping):
+            continue
         kind = event.get("type")
         if kind == "message_start":
             message = event.get("message") if isinstance(event.get("message"), Mapping) else {}
@@ -481,17 +761,21 @@ async def anthropic_stream_to_chat(
         elif kind == "content_block_start":
             block = event.get("content_block") if isinstance(event.get("content_block"), Mapping) else {}
             if block.get("type") == "tool_use":
-                position = tool_index.setdefault(event.get("index", 0), len(tool_index))
+                raw_idx = event.get("index")
+                block_idx = raw_idx if isinstance(raw_idx, int) else 0
+                position = tool_index.setdefault(block_idx, len(tool_index))
                 yield chunk({"tool_calls": [{
                     "index": position, "id": block.get("id"), "type": "function",
-                    "function": {"name": block.get("name"), "arguments": ""},
+                    "function": {"name": block.get("name") or "", "arguments": ""},
                 }]})
         elif kind == "content_block_delta":
             delta = event.get("delta") if isinstance(event.get("delta"), Mapping) else {}
             if delta.get("type") == "text_delta":
                 yield chunk({"content": delta.get("text") or ""})
             elif delta.get("type") == "input_json_delta":
-                position = tool_index.get(event.get("index", 0), 0)
+                raw_idx = event.get("index")
+                block_idx = raw_idx if isinstance(raw_idx, int) else 0
+                position = tool_index.get(block_idx, 0)
                 yield chunk({"tool_calls": [{
                     "index": position, "function": {"arguments": delta.get("partial_json") or ""},
                 }]})
@@ -516,16 +800,22 @@ async def anthropic_stream_to_chat(
 
 def responses_to_chat_request(input_value: Any, params: Mapping[str, Any]) -> dict[str, Any]:
     messages: list[dict[str, Any]] = []
+    seen_non_system = False
     instructions = text_content(params.get("instructions"))
     if instructions:
         messages.append({"role": "system", "content": instructions})
     if isinstance(input_value, str):
         messages.append({"role": "user", "content": input_value})
+        seen_non_system = True
     for item in _items(input_value):
         kind = item.get("type") or ("message" if "role" in item else None)
         if kind == "message":
-            messages.append(_responses_message(item))
+            msg = _responses_message(item, mid_conversation=seen_non_system)
+            if msg["role"] != "system":
+                seen_non_system = True
+            messages.append(msg)
         elif kind in ("function_call", "custom_tool_call"):
+            seen_non_system = True
             arguments = (json.dumps({"input": item.get("input", "")})
                          if kind == "custom_tool_call" else item.get("arguments"))
             call = _tool_call(item.get("call_id"), item.get("name"), arguments)
@@ -535,6 +825,7 @@ def responses_to_chat_request(input_value: Any, params: Mapping[str, Any]) -> di
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
         elif kind in ("function_call_output", "custom_tool_call_output"):
+            seen_non_system = True
             output = item.get("output")
             messages.append(
                 {
@@ -583,9 +874,16 @@ def responses_to_chat_request(input_value: Any, params: Mapping[str, Any]) -> di
     return request
 
 
-def _responses_message(item: Mapping[str, Any]) -> dict[str, Any]:
+def _responses_message(
+    item: Mapping[str, Any], *, mid_conversation: bool = False
+) -> dict[str, Any]:
     role = item.get("role")
-    role = "system" if role == "developer" else role  # most free providers lack "developer"
+    if role == "developer":
+        # Leading developer messages become system; mid-conversation developer messages
+        # become user so local Qwen Jinja templates never reject mid-chat system roles.
+        role = "user" if mid_conversation else "system"
+    elif role == "system" and mid_conversation:
+        role = "user"
     content = item.get("content")
     if isinstance(content, str):
         return {"role": role, "content": content}
@@ -718,6 +1016,8 @@ async def chat_stream_to_responses(
     finish: str | None = None
     usage: tuple[int, int] | None = None
     async for chunk in chunks:
+        if not isinstance(chunk, Mapping):
+            continue
         usage = _usage(chunk) or usage
         for choice in _items(chunk.get("choices"))[:1]:
             delta = choice.get("delta") if isinstance(choice.get("delta"), Mapping) else {}
@@ -744,14 +1044,18 @@ async def chat_stream_to_responses(
                     content_index=0, delta=text,
                 )
             for call in _items(delta.get("tool_calls")):
-                position = call.get("index", 0)
+                raw_pos = call.get("index")
+                position = raw_pos if isinstance(raw_pos, int) else 0
                 function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
                 item = calls.get(position)
                 if item is None:
+                    raw_id = call.get("id")
+                    call_id = raw_id if isinstance(raw_id, str) and raw_id else _new_id("call")
+                    raw_name = _response_tool_name(function.get("name"), tool_names)
                     item = {
                         "kind": "call", "id": _new_id("fc"), "index": len(order),
-                        "call_id": call.get("id") or _new_id("call"),
-                        "name": _response_tool_name(function.get("name"), tool_names), "arguments": "",
+                        "call_id": call_id,
+                        "name": raw_name if isinstance(raw_name, str) else "", "arguments": "",
                     }
                     calls[position] = item
                     order.append(item)
@@ -760,7 +1064,11 @@ async def chat_stream_to_responses(
                         output_index=item["index"],
                         item=_call_item(item["id"], item["call_id"], item["name"], "", "in_progress", custom_tools),
                     )
+                elif not item["name"] and isinstance(function.get("name"), str) and function["name"]:
+                    item["name"] = _response_tool_name(function["name"], tool_names)
                 arguments = function.get("arguments")
+                if isinstance(arguments, Mapping):
+                    arguments = json.dumps(arguments)
                 if isinstance(arguments, str) and arguments:
                     item["arguments"] += arguments
                     if item["name"] in custom_tools:
@@ -769,7 +1077,9 @@ async def chat_stream_to_responses(
                         "response.function_call_arguments.delta",
                         item_id=item["id"], output_index=item["index"], delta=arguments,
                     )
-            finish = choice.get("finish_reason") or finish
+            raw_finish = choice.get("finish_reason")
+            if isinstance(raw_finish, str) and raw_finish:
+                finish = raw_finish
 
     output: list[dict[str, Any]] = []
     for item in order:
