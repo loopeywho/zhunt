@@ -14,8 +14,16 @@ def _isolated_state_db(tmp_path, monkeypatch):
     for name in ("ZHUNT_CATALOG_UPDATES", "ZHUNT_CATALOG_URL", "ZHUNT_CATALOG_PUBKEY"):
         monkeypatch.delenv(name, raising=False)
     # ...nor a local model the tester has set up (zhunt local setup)
-    for name in ("ZHUNT_LOCAL_URL", "ZHUNT_LOCAL_PORT", "ZHUNT_LOCAL_MODEL",
-                 "ZHUNT_LOCAL_CONTEXT", "ZHUNT_LOCAL_TOOLS"):
+    for name in (
+        "ZHUNT_LOCAL_URL",
+        "ZHUNT_LOCAL_PORT",
+        "ZHUNT_LOCAL_MODEL",
+        "ZHUNT_LOCAL_CONTEXT",
+        "ZHUNT_LOCAL_TOOLS",
+        "ZHUNT_CASCADE",
+        "ZHUNT_CASCADE_COLD_PREFILL_TOKENS",
+        "ZHUNT_CASCADE_FAILURE_STRIKES",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 

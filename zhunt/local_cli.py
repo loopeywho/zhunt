@@ -79,6 +79,11 @@ def _wait_until_answering(base_url: str, timeout: float) -> bool:
 def _register(settings: local_setup.ServerSettings) -> None:
     save_env_value(local_provider.URL_ENV, settings.base_url, _env_path())
     save_env_value(local_provider.CONTEXT_ENV, str(settings.context), _env_path())
+    save_env_value(
+        local_provider.TOOLS_ENV,
+        local_provider.local_tools_env_value(settings.context),
+        _env_path(),
+    )
     typer.echo(
         f"Registered the local model at {settings.base_url} in {_env_path()}. "
         "Restart the Zhunt daemon to use it; mark a chat private with the "
