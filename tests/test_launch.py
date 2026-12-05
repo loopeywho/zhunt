@@ -50,8 +50,25 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.env["OPENAI_BASE_URL"], endpoint)
         self.assertEqual(plan.env["OPENAI_API_KEY"], KEY)
 
+    def test_claude_plan_sets_anthropic_base_url_and_api_key(self) -> None:
+        plan = build_plan("claude", port=4321, key=KEY, extra_args=("-p", "hi"))
+
+        self.assertEqual(plan.argv, ("claude", "--model", "zhunt-auto", "-p", "hi"))
+        self.assertEqual(
+            plan.env,
+            {
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:4321",
+                "ANTHROPIC_API_KEY": KEY,
+            },
+        )
+        self.assertEqual(plan.secret_names, frozenset({"ANTHROPIC_API_KEY"}))
+        rendered = plan.render(KEY)
+        self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:4321", rendered)
+        self.assertIn("ANTHROPIC_API_KEY=***", rendered)
+        self.assertNotIn(KEY, rendered)
+
     def test_no_plan_puts_the_key_on_the_command_line(self) -> None:
-        for name in ("codex", "hermes"):
+        for name in ("claude", "codex", "hermes"):
             plan = build_plan(name, port=4000, key=KEY)
             self.assertFalse(any(KEY in part for part in plan.argv), name)
 
@@ -66,7 +83,7 @@ class LaunchCommandTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.stubs = self.root / "stubs"
         self.stubs.mkdir()
-        for name in ("codex", "hermes"):
+        for name in ("claude", "codex", "hermes"):
             write_stub(self.stubs, name)
         self.out = self.root / "stub-out.json"
         self.cwd = self.root / "cwd"
@@ -88,6 +105,7 @@ class LaunchCommandTests(unittest.TestCase):
 
     def test_each_app_receives_endpoint_and_key_only_in_its_environment(self) -> None:
         expectations = {
+            "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
             "codex": ("ZHUNT_API_KEY", None),
             "hermes": ("OPENAI_API_KEY", "CUSTOM_BASE_URL"),
         }
@@ -128,12 +146,14 @@ class LaunchCommandTests(unittest.TestCase):
         with fake_daemon() as port:
             home = make_home(self.root, port=port)
             # Pre-existing app configs that v1 would have rewritten.
+            (home / ".claude").mkdir()
+            (home / ".claude" / "settings.json").write_text('{"theme": "dark"}\n')
             (home / ".codex").mkdir()
             (home / ".codex" / "config.toml").write_text('model = "gpt-x"\n')
             (home / ".hermes").mkdir()
             (home / ".hermes" / "config.yaml").write_text("model:\n  default: x\n")
             before = snapshot(home, self.cwd)
-            for name in ("codex", "hermes"):
+            for name in ("claude", "codex", "hermes"):
                 result = self.invoke(["launch", name], home)
                 self.assertEqual(result.exit_code, 0, result.output)
                 result = self.invoke(["launch", name, "--dry-run"], home)
@@ -144,7 +164,7 @@ class LaunchCommandTests(unittest.TestCase):
     def test_dry_run_hides_key_and_starts_nothing(self) -> None:
         with fake_daemon() as port:
             home = make_home(self.root, port=port)
-            for name in ("codex", "hermes"):
+            for name in ("claude", "codex", "hermes"):
                 with self.subTest(app=name):
                     result = self.invoke(["launch", name, "--dry-run"], home)
 
@@ -233,11 +253,19 @@ class LaunchCommandTests(unittest.TestCase):
             home = make_home(self.root, port=port)
             (home / ".hermes").mkdir()
             (home / ".hermes" / ".env").write_text("OPENAI_API_KEY=sk-someone-elses\n")
+            (home / ".claude").mkdir()
+            (home / ".claude" / "settings.json").write_text(
+                '{"env": {"ANTHROPIC_API_KEY": "sk-ant-secret", "ANTHROPIC_BASE_URL": "https://other"}}\n'
+            )
 
             hermes = self.invoke(["launch", "hermes", "--dry-run"], home)
+            claude = self.invoke(["launch", "claude", "--dry-run"], home)
 
         self.assertIn("OPENAI_API_KEY", hermes.output)
         self.assertNotIn("sk-someone-elses", hermes.output)
+        self.assertIn("ANTHROPIC_API_KEY", claude.output)
+        self.assertIn("ANTHROPIC_BASE_URL", claude.output)
+        self.assertNotIn("sk-ant-secret", claude.output)
 
 
 class SignalForwardingTests(unittest.TestCase):

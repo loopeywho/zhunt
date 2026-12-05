@@ -31,6 +31,8 @@ from zhunt.quota import FailureKind as ProviderFailure
 from zhunt.quota import Lease, QuotaTracker, Slot
 from zhunt.registry import ModelRegistry
 from zhunt.router import (
+    CascadeDecision,
+    CascadePolicy,
     FailureKind,
     RoutingCoordinator,
     RoutingDecision,
@@ -355,6 +357,8 @@ class _Pending:
     started_at: float
     wire_dialect: str
     session: str
+    cascade_burst: bool = False
+    cascade_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -449,18 +453,53 @@ class EngineProxyHook:
             exclude = retry.exclude
 
         tokens = (request.estimated_input_tokens or 1) + request.estimated_output_tokens
+        requires_tools = bool(payload.get("tools"))
+        cascade = self.coordinator.evaluate_cascade(request, decision.session_key)
         if request.local_only:
             await self._check_local_ready()
-        try:
-            candidate, lease = self.selector.acquire(
+            candidate, lease = self._acquire_candidate(
                 decision.tier,
                 tokens=tokens,
-                requires_tools=bool(payload.get("tools")),
+                requires_tools=requires_tools,
                 exclude=exclude,
-                local_only=request.local_only,
+                local_only=True,
             )
-        except NoCandidateError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
+        elif cascade.target == "local":
+            local_pick = await self._try_acquire_local_for_cascade(
+                decision.tier,
+                tokens=tokens,
+                requires_tools=requires_tools,
+                exclude=exclude,
+            )
+            if local_pick is not None:
+                candidate, lease = local_pick
+            else:
+                candidate, lease = self._acquire_candidate(
+                    decision.tier,
+                    tokens=tokens,
+                    requires_tools=requires_tools,
+                    exclude=exclude,
+                    local_only=False,
+                )
+        elif cascade.target == "cloud":
+            local_ids = frozenset(
+                m.id for m in self.catalog.models if self.selector.is_local(m)
+            )
+            candidate, lease = self._acquire_candidate(
+                decision.tier,
+                tokens=tokens,
+                requires_tools=requires_tools,
+                exclude=exclude | local_ids,
+                local_only=False,
+            )
+        else:
+            candidate, lease = self._acquire_candidate(
+                decision.tier,
+                tokens=tokens,
+                requires_tools=requires_tools,
+                exclude=exclude,
+                local_only=False,
+            )
         provider = self.catalog.providers.get(candidate.model.platform)
         if provider is None:  # the catalog was replaced between ranking and here
             raise HTTPException(status_code=503, detail="the model catalog just changed; retry")
@@ -469,6 +508,11 @@ class EngineProxyHook:
             raise HTTPException(
                 status_code=503, detail=f"{provider.key_env} is not configured"
             )
+        if provider.local:
+            canonical = local_provider.canonicalize_for_prefix_cache(data)
+            for key in ("system", "messages", "input", "tools", "tool_choice", "response_format", "text"):
+                if key in canonical:
+                    data[key] = canonical[key]
         data["model"] = f"{provider.litellm_provider}/{candidate.model.model_id}"
         # no-key providers get no Authorization header: OVHcloud rejects a made-up key
         data["api_key"] = None if api_key == _ANONYMOUS_KEY else api_key
@@ -489,12 +533,14 @@ class EngineProxyHook:
                 started_at=time.perf_counter(),
                 wire_dialect=_telemetry_wire_dialect(call_type),
                 session=_header(headers, "x-session-id") or decision.session_key,
+                cascade_burst=cascade.burst,
+                cascade_reason=cascade.reason if cascade.reason != "disabled" else None,
             )
         metadata = data.get("metadata")
         if not isinstance(metadata, dict):
             metadata = {}
             data["metadata"] = metadata
-        metadata["zhunt"] = {
+        zhunt_meta: dict[str, Any] = {
             "requested_alias": decision.requested_alias,
             "session_key": decision.session_key,
             "tier": candidate.tier.value,
@@ -505,6 +551,14 @@ class EngineProxyHook:
             "reused_session_route": decision.reused_session_route,
             "escalation_count": decision.escalation_count,
         }
+        if cascade.reason != "disabled":
+            zhunt_meta["cascade"] = {
+                "target": cascade.target,
+                "burst": cascade.burst,
+                "reason": cascade.reason,
+                "local_strikes": cascade.local_strikes,
+            }
+        metadata["zhunt"] = zhunt_meta
         return data
 
     async def async_post_call_success_hook(
@@ -555,6 +609,52 @@ class EngineProxyHook:
             pending = self._pop_pending(request_data)
             if pending is not None:
                 self._finish(pending, last_chunk, failure)
+
+    def _acquire_candidate(
+        self,
+        tier: Tier,
+        *,
+        tokens: int,
+        requires_tools: bool,
+        exclude: frozenset[str],
+        local_only: bool,
+    ) -> tuple[Candidate, Lease]:
+        try:
+            return self.selector.acquire(
+                tier,
+                tokens=tokens,
+                requires_tools=requires_tools,
+                exclude=exclude,
+                local_only=local_only,
+            )
+        except NoCandidateError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+    async def _try_acquire_local_for_cascade(
+        self,
+        tier: Tier,
+        *,
+        tokens: int,
+        requires_tools: bool,
+        exclude: frozenset[str],
+    ) -> tuple[Candidate, Lease] | None:
+        """Best-effort local pick for a non-private Zhunt Cascade turn."""
+
+        provider = self.catalog.providers.get(local_provider.PLATFORM)
+        if provider is None:
+            return None
+        if not await local_provider.is_answering(provider.base_url):
+            return None
+        try:
+            return self.selector.acquire(
+                tier,
+                tokens=tokens,
+                requires_tools=requires_tools,
+                exclude=exclude,
+                local_only=True,
+            )
+        except NoCandidateError:
+            return None
 
     async def _check_local_ready(self) -> None:
         """Stop a private chat with a clear message when the local model cannot
@@ -608,11 +708,15 @@ class EngineProxyHook:
             self._record_spend(model, input_tokens, output_tokens)
         if failure is None:
             self.coordinator.record_success(pending.decision)
+            if self.selector.is_local(model) or pending.cascade_burst:
+                self.coordinator.record_local_success(pending.decision.session_key)
             return
+        if self.selector.is_local(model):
+            if not pending.request.local_only:
+                self.coordinator.record_local_failure(pending.decision.session_key)
+            return  # a replay would only rerun the same slow local generation
         if pending.escalated or pending.attempt_id is None:
             return  # one promotion per client request
-        if self.selector.is_local(model):
-            return  # a replay would only rerun the same slow local generation
         promoted = self.coordinator.escalate(pending.decision, failure)
         if promoted.tier == pending.decision.tier:
             return  # already at the top tier: a replay would only repeat the call
@@ -632,12 +736,14 @@ class EngineProxyHook:
         self._record_decision(
             pending, None, kind.value if kind is not None else "client-error"
         )
-        if kind is None:
-            return
         candidate = pending.candidate
         if self.selector.is_local(candidate.model):
             # The client sees this error. No bench (a restarted server must work at
             # once) and no replay (a private chat has nowhere else to go).
+            if not pending.request.local_only:
+                self.coordinator.record_local_failure(pending.decision.session_key)
+            return
+        if kind is None:
             return
         self._learn_from_error(candidate.model, error)
         self._bench(candidate.model, candidate.key_id, kind, retry_after)
@@ -1090,8 +1196,9 @@ def build_engine_hook(
     policy = policy_from_env(env)
     selector = Selector(catalog, quota, reliability, keys, policy=policy)
     registry = registry_from_catalog(catalog)
+    cascade_policy = CascadePolicy.from_env(env)
     hook = EngineProxyHook(
-        RoutingCoordinator(registry=registry),
+        RoutingCoordinator(registry=registry, cascade_policy=cascade_policy),
         selector,
         quota,
         reliability,

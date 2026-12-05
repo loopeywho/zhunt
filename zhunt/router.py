@@ -24,6 +24,59 @@ class FailureKind(str, Enum):
     REFUSAL = "refusal"
 
 
+CASCADE_ENV = "ZHUNT_CASCADE"
+CASCADE_COLD_PREFILL_ENV = "ZHUNT_CASCADE_COLD_PREFILL_TOKENS"
+CASCADE_STRIKES_ENV = "ZHUNT_CASCADE_FAILURE_STRIKES"
+DEFAULT_CASCADE_COLD_PREFILL_TOKENS = 24_000
+DEFAULT_CASCADE_FAILURE_STRIKES = 2
+_CASCADE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+@dataclass(frozen=True)
+class CascadePolicy:
+    """Opt-in hybrid local-first + single-turn free-cloud burst policy (Patch 0032).
+
+    Disabled by default (``ZHUNT_CASCADE=1`` enables it). Never overrides
+    ``request.local_only`` (``x-zhunt-private: 1`` or ``zhunt-local``/``zhunt-private``).
+    """
+
+    enabled: bool = False
+    cold_prefill_tokens: int = DEFAULT_CASCADE_COLD_PREFILL_TOKENS
+    failure_strikes_threshold: int = DEFAULT_CASCADE_FAILURE_STRIKES
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> CascadePolicy:
+        source = env or {}
+        enabled = (source.get(CASCADE_ENV) or "").strip().lower() in _CASCADE_TRUTHY
+        raw_tokens = (source.get(CASCADE_COLD_PREFILL_ENV) or "").strip()
+        cold_prefill = (
+            int(raw_tokens)
+            if raw_tokens.isdigit() and int(raw_tokens) >= 1
+            else DEFAULT_CASCADE_COLD_PREFILL_TOKENS
+        )
+        raw_strikes = (source.get(CASCADE_STRIKES_ENV) or "").strip()
+        strikes = (
+            int(raw_strikes)
+            if raw_strikes.isdigit() and int(raw_strikes) >= 1
+            else DEFAULT_CASCADE_FAILURE_STRIKES
+        )
+        return cls(
+            enabled=enabled,
+            cold_prefill_tokens=cold_prefill,
+            failure_strikes_threshold=strikes,
+        )
+
+
+@dataclass(frozen=True)
+class CascadeDecision:
+    """Per-turn hybrid cascade outcome."""
+
+    target: str  # "default" | "local" | "cloud"
+    burst: bool = False
+    reason: str = "disabled"
+    local_strikes: int = 0
+
+
 @dataclass(frozen=True)
 class RoutingRequest:
     """Protocol-neutral request emitted by each wire adapter."""
@@ -73,14 +126,86 @@ class RoutingCoordinator:
         classifier: HeuristicClassifier | None = None,
         stickiness: SessionStickiness | None = None,
         latency_weight: float = 0.0,
+        cascade_policy: CascadePolicy | None = None,
     ) -> None:
         self.registry = registry
         self.classifier = classifier or HeuristicClassifier()
         self.stickiness = stickiness or SessionStickiness()
         self.latency_weight = latency_weight
+        self.cascade_policy = cascade_policy or CascadePolicy()
         self._failure_counts: dict[str, int] = {}
+        self._local_failure_strikes: dict[str, int] = {}
         self._promoted_sessions: dict[str, int] = {}
         self._lock = RLock()
+
+    def evaluate_cascade(
+        self,
+        request: RoutingRequest,
+        key: str | None = None,
+    ) -> CascadeDecision:
+        """Evaluate whether a turn should stay local or burst to cloud for a single turn.
+
+        Hard privacy invariant: ``request.local_only`` ALWAYS stays local regardless of
+        cascade policy, token count, or consecutive failure strikes.
+        """
+
+        if request.local_only:
+            return CascadeDecision(
+                target="local",
+                burst=False,
+                reason="local_only_privacy",
+                local_strikes=0,
+            )
+        if not self.cascade_policy.enabled:
+            return CascadeDecision(
+                target="default",
+                burst=False,
+                reason="disabled",
+                local_strikes=0,
+            )
+        session = key or session_key(
+            session_id=request.session_id,
+            system_prompt=request.system_prompt,
+            first_user_message=request.first_user_message,
+        )
+        strikes = self.local_failure_strikes(session)
+        if (
+            request.estimated_input_tokens is not None
+            and request.estimated_input_tokens > self.cascade_policy.cold_prefill_tokens
+        ):
+            return CascadeDecision(
+                target="cloud",
+                burst=True,
+                reason="cold_prefill_burst",
+                local_strikes=strikes,
+            )
+        if strikes >= self.cascade_policy.failure_strikes_threshold:
+            return CascadeDecision(
+                target="cloud",
+                burst=True,
+                reason="local_failure_strikes",
+                local_strikes=strikes,
+            )
+        return CascadeDecision(
+            target="local",
+            burst=False,
+            reason="local_default",
+            local_strikes=strikes,
+        )
+
+    def local_failure_strikes(self, key: str) -> int:
+        with self._lock:
+            return self._local_failure_strikes.get(key, 0)
+
+    def record_local_failure(self, key: str) -> int:
+        with self._lock:
+            strikes = self._local_failure_strikes.get(key, 0) + 1
+            self._local_failure_strikes[key] = strikes
+            return strikes
+
+    def record_local_success(self, key: str) -> None:
+        with self._lock:
+            self._local_failure_strikes.pop(key, None)
 
     def route(
         self,
